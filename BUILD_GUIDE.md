@@ -149,3 +149,28 @@ ffmpeg is called directly with argument lists (no shell, no `ffmpeg-python` depe
 
 Build: `python build_exe.py` -> `dist/CinePulseAI/` -> `dist/CinePulseAI-StoryRecap-1GB-Portable.zip`
 (`.streamlit/config.toml` is bundled and also placed beside the exe).
+
+
+## AI Generator Lab and the built-in meme / GIF library
+
+**AI Generator Lab (second tab).** Upload one or more clips (or give paths of videos already on the computer), paste a
+script, pick a voice and speed and click *Narrate my clips*. `backend/narration_lab.py` turns the script into speech with
+`backend/tts_engine.py` (edge-tts: free, no API key, but it needs internet while it speaks) or uses your own narration
+audio file (works offline), mixes it over the clip with ffmpeg (the clip's own sound ducks under the voice; level and
+ducking are adjustable), optionally burns the script in as subtitles timed to the narration and uploads each result to
+Google Drive. If the narration is longer than the clip you choose between holding the last frame or cutting the narration.
+With several clips the script is either used on each or spread over them in order. Subtitle timing is spread by word
+length, so it is close, not frame-exact.
+
+**Meme library.** Contextual Meme Reactions can use the **Built-In Library**, your **Custom Uploaded Library**, or
+**Both Combined** (default in the UI; the backend default stays *custom*, so existing callers behave as before).
+* `storage/builtin_memes/` ships in the app: 29 original GIFs / pictures generated with OpenCV + ffmpeg
+  (`python backend/builtin_pack.py` rebuilds them), one folder per reaction, plus `manifest.json` (emotion, ReactionGIF-style
+  labels humor / shock / celebration / disbelief / applause / neutral, keywords, size, duration). It is read-only.
+* `storage/user_memes/` is yours: add `.gif .mp4 .png .jpg` files in the app (or drop them into mood-named folders). An older
+  `storage/memes/` folder that already has clips keeps being used.
+* GIFs loop (`-ignore_loop 0`) to fill their on-screen slot, pictures are held as stills, everything is scaled and
+  normalised to 25 fps by ffmpeg. When both libraries have an equally good match, yours wins.
+
+Build: `python build_exe.py` -> `dist/CinePulseAI/` -> `dist/CinePulseAI-Narrator-MemePack-Portable.zip`
+(`storage/builtin_memes` is bundled into `_internal/`; an empty `storage/user_memes/` is created beside the exe).

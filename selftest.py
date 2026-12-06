@@ -26,7 +26,7 @@ MODULES = [
     "faster_whisper", "ctranslate2", "googleapiclient.discovery", "googleapiclient.http",
     "google_auth_oauthlib.flow", "google.oauth2.credentials", "yt_dlp",
     "pipeline", "uploader", "scorer", "transcriber", "video_engine", "ocr_engine", "rapidocr_onnxruntime",
-    "subtitle_engine", "music_finder", "social_metadata", "meme_matcher", "story_recap", "upload_limits",
+    "subtitle_engine", "music_finder", "social_metadata", "meme_matcher", "story_recap", "upload_limits", "narration_lab", "tts_engine", "builtin_pack",
 ]
 
 
@@ -217,6 +217,27 @@ def check_recap_and_uploads() -> str:
     return "9 MB streamed to disk in chunks; limits 500/1024 MB; recap order OK"
 
 
+def check_narration_and_meme_library() -> str:
+    """AI Generator Lab helpers + the built-in reaction pack and the combined library load (no network, no encoding)."""
+    import meme_matcher
+    import narration_lab
+    import tts_engine
+
+    if tts_engine.validate_voice(tts_engine.DEFAULT_VOICE) != tts_engine.DEFAULT_VOICE or tts_engine.format_rate(10) != "+10%":
+        raise RuntimeError("voice / speed helpers are wrong")
+    parts = narration_lab.allocate_script("One. Two. Three. Four.", [5, 5])
+    if len(parts) != 2 or " ".join(parts) != "One. Two. Three. Four.":
+        raise RuntimeError("script splitting is wrong")
+    built = meme_matcher.BuiltinLibrary().scan()
+    if not built.clips or built.failed:
+        raise RuntimeError(f"the built-in reaction pack is missing or broken ({built.dir}; {built.failed[:2]})")
+    gifs = sum(1 for c in built.clips if c["kind"] == "gif")
+    both = meme_matcher.CombinedLibrary(meme_matcher.MemeLibrary(meme_matcher.default_meme_dir()), built).scan()
+    if len(both.clips) < len(built.clips):
+        raise RuntimeError("the combined library lost clips")
+    return f"built-in pack: {len(built.clips)} reactions ({gifs} GIFs); combined library {len(both.clips)}; narration helpers OK"
+
+
 def check_social() -> str:
     import social_metadata as sm
 
@@ -316,6 +337,7 @@ def run_all(app_path: Optional[Path] = None, log: Callable[[str], None] = print)
         ("background music mixer", "fail", check_music),
         ("YT/IG/FB captions & tags", "fail", check_social),
         ("summary compilation + chunked uploads", "fail", check_recap_and_uploads),
+        ("AI Generator Lab + meme library", "fail", check_narration_and_meme_library),
         ("auto-meme reactions", "fail", check_memes),
         ("on-screen text (OCR)", "fail", check_ocr),
         ("app page", "fail", lambda: check_app_page(app_path)),

@@ -31,8 +31,10 @@ sys.path.insert(0, str(ROOT / "backend"))
 import streamlit as st  # noqa: E402
 
 import music_finder  # noqa: E402
+import narration_lab  # noqa: E402
 import pipeline  # noqa: E402
 import subtitle_engine  # noqa: E402
+import tts_engine  # noqa: E402
 import upload_limits  # noqa: E402
 import uploader  # noqa: E402
 
@@ -543,6 +545,32 @@ def render_recap_card(recap: dict | None) -> None:
 MEME_MODES = {"Auto (cut away on big reactions, otherwise a corner tile)": "auto", "Corner tile only": "overlay",
               "Full-screen cutaway only": "cutaway"}
 MEME_POSITIONS = ["Auto (avoid other tiles)"] + list(pipeline.PIP_PRESETS)
+MEME_SOURCES = {"Both Combined": "both", "Built-In Library": "builtin", "Custom Uploaded Library": "custom"}
+BROWSE_LIMIT = 12
+
+
+def render_meme_browser(prefix: str, lib, builtin) -> None:
+    """Preview the reaction files: built-in pack or your own, filtered by emotion. GIFs animate in the browser."""
+    which = st.selectbox("Browse", ["Built-in library", "Custom library"], key=f"{prefix}_meme_browse_src")
+    source = builtin if which.startswith("Built") else lib
+    source.ensure_scanned()
+    emos = sorted({e for c in source.clips for e in (c["emotions"] or {"untagged": 1})})
+    pick = st.selectbox("Reaction", ["all"] + emos, key=f"{prefix}_meme_browse_emo")
+    shown = [c for c in source.clips if pick == "all" or pick in (c["emotions"] or {"untagged": 1})][:BROWSE_LIMIT]
+    if not shown:
+        st.caption("Nothing here yet." if source is lib else "The built-in pack is missing; click 'Restore built-in pack'.")
+        return
+    cols = st.columns(4)
+    for i, c in enumerate(shown):
+        with cols[i % 4]:
+            try:
+                if c.get("kind") == "video":
+                    st.video(c["path"])
+                else:
+                    st.image(c["path"], width=110)
+                st.caption(c["name"])
+            except Exception as exc:  # noqa: BLE001 - a bad file must not break the panel
+                st.caption(f"{c['name']} (cannot preview: {exc})")
 
 
 def render_meme_panel(prefix: str) -> dict | None:
@@ -555,8 +583,25 @@ def render_meme_panel(prefix: str) -> dict | None:
                               "splices it in as a corner tile or a quick cutaway. Runs on the CPU, no API key.")
         lib = mm.MemeLibrary(mm.default_meme_dir())
         info = lib.summary()
-        st.caption(f"Meme folder: {info['folder']} - {info['clips']} clip(s). Matching uses folder names "
-                   "(laugh/, shock/, ...), file names and tags, not the picture itself.")
+        builtin = mm.BuiltinLibrary()
+        built_n = len(builtin.ensure_scanned().clips)
+        source_label = st.radio("Which library to use", list(MEME_SOURCES), key=f"{prefix}_meme_source", horizontal=True,
+                                disabled=not on,
+                                help="Built-in: the pack of GIFs and pictures that ships with the app. Custom: the files you "
+                                     "added. Both: everything together (your own files win ties).")
+        st.caption(f"Built-in library: {built_n} GIF / picture reaction(s) ready. Your custom library: {info['clips']} file(s) "
+                   f"in {info['folder']}. Matching uses folder names (laugh/, shock/, ...), file names and tags, not the picture itself.")
+        if not built_n and st.button("Restore built-in pack", key=f"{prefix}_meme_restore_builtin",
+                                     help="Draws the 29 original starter GIFs again (a few seconds, no download)."):
+            try:
+                import builtin_pack
+
+                out = builtin_pack.build_builtin_pack(str(builtin.dir))
+                st.success(f"Restored {out['total']} built-in reactions.")
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Could not restore the built-in pack: {exc}")
+        if st.checkbox("Browse the libraries (preview)", value=False, key=f"{prefix}_meme_browse"):
+            render_meme_browser(prefix, lib, builtin)
         c1, c2, c3 = st.columns(3)
         with c1:
             mode_label = st.selectbox("Style", list(MEME_MODES), key=f"{prefix}_meme_mode", disabled=not on)
@@ -579,10 +624,10 @@ def render_meme_panel(prefix: str) -> dict | None:
                 my = st.number_input("Tile Y (pixels)", 0, 3000, 200, key=f"{prefix}_meme_y")
             xy = (int(mx), int(my))
 
-        st.markdown("**Reaction clip library**")
+        st.markdown("**Custom library** - add your own reaction files")
         emo_label = st.selectbox("File the upload under", ["(let the file name decide)"] + list(mm.EMOTIONS),
                                  key=f"{prefix}_meme_emo")
-        ups = st.file_uploader("Add your own reaction videos", type=[e.lstrip(".") for e in mm.VIDEO_EXTENSIONS],
+        ups = st.file_uploader("Add your own memes / GIFs (.gif .mp4 .png .jpg ...)", type=[e.lstrip(".") for e in mm.MEDIA_EXTENSIONS],
                                accept_multiple_files=True, key=f"{prefix}_meme_up")
         b1, b2 = st.columns(2)
         with b1:
@@ -615,7 +660,7 @@ def render_meme_panel(prefix: str) -> dict | None:
     if not on:
         return None
     cfg = {"enabled": True, "mode": MEME_MODES[mode_label], "max_per_minute": float(per_min),
-           "sensitivity": sens / 100.0, "use_audio": bool(use_audio)}
+           "sensitivity": sens / 100.0, "use_audio": bool(use_audio), "source": MEME_SOURCES[source_label]}
     if not pos_label.startswith("Auto"):
         cfg["position"] = pos_label
         if xy:
@@ -814,6 +859,166 @@ def render_clip_tab(folder_id: str) -> None:
 
 
 # --------------------------------------------------------------------------- #
+LAB_LONGER = {"Hold the last frame until the narration ends": "extend", "Cut the narration at the end of the clip": "trim"}
+LAB_SPLIT = {"Same script on every clip": "each", "Spread the script over the clips, in order": "spread"}
+AUDIO_TYPES = [e.lstrip(".") for e in narration_lab.AUDIO_EXTENSIONS]
+MAX_NARRATION_AUDIO = 100 * 1024 * 1024
+
+
+def lab_local_paths(text: str) -> tuple[list[str], list[str]]:
+    """(paths, errors) for videos already on this computer, one path per line (used in place, never copied or deleted)."""
+    paths, errors = [], []
+    for line in (text or "").splitlines():
+        if not line.strip():
+            continue
+        p, err = local_video_path(line)
+        if err:
+            errors.append(err)
+        elif p:
+            paths.append(p)
+    return paths, errors
+
+
+def render_lab_card(i: int, video: dict) -> None:
+    with st.container(border=True):
+        ok = bool(video.get("output_path")) and not video.get("error")
+        st.markdown('<div class="cp-clip-head"><span class="cp-rank">' + str(i) + "</span>"
+                    + badge("narrated" if ok else "failed", "ok" if ok else "warn")
+                    + (badge(f"{video['duration']:.1f}s", "time") if video.get("duration") else "")
+                    + badge("subtitled" if video.get("subtitled") else "no subtitles", "ok" if video.get("subtitled") else "warn")
+                    + badge("backed up" if video.get("drive_link") else "local only", "ok" if video.get("drive_link") else "warn")
+                    + "</div>", unsafe_allow_html=True)
+        if video.get("error"):
+            st.error(f"Clip {i}: {video['error']}")
+            return
+        path = video["output_path"]
+        left, right = st.columns([1, 2])
+        with left:
+            if path and os.path.isfile(path):
+                st.video(path)
+                try:
+                    if os.path.getsize(path) <= MAX_INLINE_DOWNLOAD:
+                        with open(path, "rb") as fh:
+                            st.download_button("⬇ Download narrated video", fh.read(), file_name=Path(path).name, mime="video/mp4",
+                                               key=f"dl_lab_{i}_{Path(path).name}", use_container_width=True)
+                    else:
+                        st.caption(f"Saved on this computer: {path}")
+                except OSError as exc:
+                    st.caption(f"Download unavailable ({exc}).")
+            if video.get("drive_link"):
+                st.link_button("Open in Google Drive", video["drive_link"])
+        with right:
+            if video.get("narration_text"):
+                st.markdown("**Narration script**")
+                st.write(video["narration_text"])
+            if video.get("narration_path"):
+                st.caption(f"Voice-over audio saved: {video['narration_path']}")
+
+
+def render_lab_tab(folder_id: str) -> None:
+    """⚡ AI Generator Lab: narrate a script in the background of the user's own video clips."""
+    section_header("⚡ AI Generator Lab",
+                   "Narrate your own script over your video clips: a voice-over is mixed in, your clip's sound ducks under it, "
+                   "and the script can be burned in as subtitles.")
+    st.markdown(steps_html(["Add clips", "Write script", "Voice + speed", "Mix + duck", "Subtitles", "Drive"]), unsafe_allow_html=True)
+    limit_mb = active_upload_limit_mb()
+    ups = st.file_uploader(f"Upload one or more video clips (each up to {upload_limits.label_for(limit_mb)})", type=VIDEO_TYPES,
+                           accept_multiple_files=True, key="lab_files")
+    kept = []
+    for u in (ups or []):
+        if upload_limits.too_big(getattr(u, "size", None), limit_mb):
+            st.error(upload_limits.too_big_message(u.name, u.size, limit_mb))
+        else:
+            kept.append(u)
+    ups = kept
+    local_text = st.text_area("...or clips already on this computer (one path per line, best for very large files)",
+                              key="lab_local_paths", height=70, placeholder=r"C:\Videos\clip1.mp4")
+    local_paths, local_errors = lab_local_paths(local_text)
+    for err in local_errors:
+        st.error(err)
+
+    script = st.text_area("Narration script", key="lab_script", height=170,
+                          placeholder="Type or paste what the voice should say...",
+                          help=f"Up to {narration_lab.MAX_SCRIPT_CHARS:,} characters.")
+    own_audio = st.file_uploader("...or use your own narration audio instead of text-to-speech (works offline)",
+                                 type=AUDIO_TYPES, key="lab_audio")
+    c1, c2 = st.columns(2)
+    with c1:
+        voice = st.selectbox("Voice (text-to-speech)", tts_engine.COMMON_VOICES, key="lab_voice", disabled=own_audio is not None,
+                             help="Free neural voices from the edge-tts service: no API key, but an internet connection is needed "
+                                  "while the voice is generated.")
+    with c2:
+        speed = st.slider("Speech speed (%)", -50, 100, 0, key="lab_speed", disabled=own_audio is not None,
+                          help="0 is normal speed; +20 is a bit faster, -20 a bit slower.")
+    with st.expander("🎚 Mix, subtitles & upload", expanded=False):
+        d1, d2 = st.columns(2)
+        with d1:
+            duck = st.checkbox("Lower the clip's own sound while the voice speaks (ducking)", value=True, key="lab_duck")
+            orig = st.slider("Clip's own sound level (%)", 0, 100, 80, key="lab_orig", help="0 mutes the original sound.")
+        with d2:
+            vol = st.slider("Narration volume (%)", 50, 200, 100, key="lab_vol")
+            longer_label = st.selectbox("If the narration is longer than the clip", list(LAB_LONGER), key="lab_longer")
+        split_label = st.radio("With several clips", list(LAB_SPLIT), key="lab_split", horizontal=True)
+        subs_on = st.checkbox("Burn the script into the video as subtitles", value=False, key="lab_subs_on",
+                              help="Timed to the narration (spread by word length). An .srt and .ass are saved next to each video.")
+        s1, s2, s3 = st.columns(3)
+        with s1:
+            sub_size = st.selectbox("Font size", SUBTITLE_SIZES, index=SUBTITLE_SIZES.index(subtitle_engine.DEFAULT_SIZE_PRESET),
+                                    key="lab_sub_size", disabled=not subs_on)
+        with s2:
+            sub_color = st.selectbox("Colour", SUBTITLE_COLORS, index=SUBTITLE_COLORS.index(subtitle_engine.DEFAULT_COLOR_PRESET),
+                                     key="lab_sub_color", disabled=not subs_on)
+        with s3:
+            sub_upper = st.checkbox("UPPERCASE", value=False, key="lab_sub_upper", disabled=not subs_on)
+        drive_on = st.checkbox("Auto-Upload to Google Drive", value=bool(folder_id), key="lab_drive",
+                               help="Uploads each narrated video to the Folder ID in the sidebar. Needs the Google sign-in files.")
+        if drive_on and not folder_id:
+            st.info("Enter a Google Drive Folder ID in the sidebar, or the videos are only saved on this computer.")
+
+    if st.button("Narrate my clips", type="primary", key="lab_run"):
+        if not ups and not local_paths:
+            st.warning("Add at least one video clip first.")
+        elif not (script or "").strip() and own_audio is None:
+            st.warning("Write the narration script, or upload your own narration audio.")
+        else:
+            callback, bar = make_progress()
+            temp = []
+            try:
+                clips = list(local_paths)
+                for u in ups:
+                    bar.progress(0.01, text=f"Saving {u.name} to disk")
+                    saved = save_upload(u, max_bytes=limit_mb * upload_limits.MB)
+                    temp.append(saved)
+                    clips.append(saved)
+                audio_path = None
+                if own_audio is not None:
+                    if (getattr(own_audio, "size", 0) or 0) > MAX_NARRATION_AUDIO:
+                        raise ValueError("The narration audio is larger than 100 MB.")
+                    audio_path = save_upload(own_audio, max_bytes=MAX_NARRATION_AUDIO)
+                    temp.append(audio_path)
+                st.session_state["lab_result"] = narration_lab.run_generator_lab(
+                    clips, script or "", output_dir=str(OUTPUT_DIR), voice=voice, speed_percent=float(speed),
+                    narration_audio=audio_path, duck=bool(duck), original_volume=orig / 100.0, narration_volume=vol / 100.0,
+                    longer=LAB_LONGER[longer_label], split=LAB_SPLIT[split_label],
+                    subtitles={"enabled": True, "size": sub_size, "color": sub_color, "uppercase": bool(sub_upper)} if subs_on else None,
+                    folder_id=folder_id, upload=bool(drive_on), progress=callback)
+            except Exception as exc:
+                st.session_state.pop("lab_result", None)
+                bar.empty()
+                st.error(f"Something went wrong: {exc}")
+            finally:
+                cleanup_uploads(temp)
+
+    result = st.session_state.get("lab_result")
+    if result:
+        show_warnings(result.get("warnings"))
+        videos = result["videos"]
+        done = sum(1 for v in videos if v.get("output_path") and not v.get("error"))
+        st.success(f"Narrated {done} of {len(videos)} clip(s)." + (f" Voice: {result['voice']}." if result.get("voice") else ""))
+        for i, v in enumerate(videos, start=1):
+            render_lab_card(i, v)
+
+
 def render_hero() -> None:
     st.markdown(
         '<div class="cp-hero"><div class="logo">🎬</div><div class="grow">'
@@ -833,7 +1038,11 @@ def main() -> None:
         st.session_state.setdefault("vugola_result", DEMO_CLIPS)
     folder_id = render_sidebar()
     render_hero()
-    render_clip_tab(folder_id)
+    tab_clips, tab_lab = st.tabs(["🎬 Viral Clip Studio", "⚡ AI Generator Lab"])
+    with tab_clips:
+        render_clip_tab(folder_id)
+    with tab_lab:
+        render_lab_tab(folder_id)
     st.markdown(f'<div class="cp-foot">{APP_NAME} · everything runs locally · your files never leave this computer '
                 'except the Drive backup you enable</div>', unsafe_allow_html=True)
 

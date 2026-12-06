@@ -13,4 +13,5 @@ __pycache__/
 models/faster-whisper-base/
 
 # user reaction clips / index are local data
-storage/
+storage/*
+!storage/builtin_memes/

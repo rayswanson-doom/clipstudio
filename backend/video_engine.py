@@ -575,6 +575,22 @@ def mix_background_music(video_path: str, music_path: str, output_path: str, mus
     return {"output_path": str(out.resolve()), "ducked": bool(duck and info["has_audio"]), "music_volume": float(music_volume)}
 
 
+_GIF_SUFFIXES = (".gif",)
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
+_LOOPING_MEME_SUFFIXES = _GIF_SUFFIXES + _IMAGE_SUFFIXES
+
+
+def _meme_input_args(path: str, trim_start: float, length: float) -> List[str]:
+    """ffmpeg input arguments for one reaction file. Videos: seek + cut. Animated GIFs: loop forever (`-ignore_loop 0`)
+    and cut at `length`, so a short GIF repeats to fill its slot. Pictures: held as a still for `length` seconds."""
+    suffix = Path(path).suffix.lower()
+    if suffix in _GIF_SUFFIXES:
+        return ["-ignore_loop", "0", "-t", f"{length:.3f}", "-i", str(path)]
+    if suffix in _IMAGE_SUFFIXES:
+        return ["-loop", "1", "-framerate", "25", "-t", f"{length:.3f}", "-i", str(path)]
+    return ["-ss", f"{trim_start:.3f}", "-t", f"{length:.3f}", "-i", str(path)]
+
+
 def splice_memes(input_path: str, output_path: str, matches, ffmpeg_path: Optional[str] = None,
                  progress: Optional[Callable[[float], None]] = None, border: int = 3) -> dict:
     """Lay reaction clips over a FINISHED video with ffmpeg alone (no frame-by-frame Python, so it is fast on a CPU).
@@ -612,7 +628,7 @@ def splice_memes(input_path: str, output_path: str, matches, ffmpeg_path: Option
     n_extra = 1 if (needs_sound and not base["has_audio"]) else 0
     for k, it in enumerate(items):
         length = it["end"] - it["start"]
-        cmd += ["-ss", f"{float(it.get('trim_start', 0.0)):.3f}", "-t", f"{length:.3f}", "-i", it["meme_path"]]
+        cmd += _meme_input_args(it["meme_path"], float(it.get("trim_start", 0.0)), length)
         idx = 1 + n_extra + k
         fade_out = min(0.2, length / 3)
         if it.get("mode") == "cutaway":
@@ -625,7 +641,8 @@ def splice_memes(input_path: str, output_path: str, matches, ffmpeg_path: Option
             x, y = max(0, rx - border), max(0, ry - border)
             geom = (f"scale={rw}:{rh},pad={rw + 2 * border}:{rh + 2 * border}:{border}:{border}:color=white")
             fade_in = 0.15
-        chains.append(f"[{idx}:v]{geom},setsar=1,format=rgba,fade=t=in:st=0:d={fade_in}:alpha=1,"
+        steady = "fps=25," if Path(it["meme_path"]).suffix.lower() in _LOOPING_MEME_SUFFIXES else ""
+        chains.append(f"[{idx}:v]{steady}{geom},setsar=1,format=rgba,fade=t=in:st=0:d={fade_in}:alpha=1,"
                       f"fade=t=out:st={max(0.0, length - fade_out):.3f}:d={fade_out:.3f}:alpha=1,"
                       f"setpts=PTS-STARTPTS+{it['start']:.3f}/TB[mv{k}]")
         out_label = f"v{k}"

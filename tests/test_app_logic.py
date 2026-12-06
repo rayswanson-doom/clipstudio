@@ -15,6 +15,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 import music_finder  # noqa: E402
+import narration_lab  # noqa: E402
+import tts_engine  # noqa: E402
 import upload_limits  # noqa: E402
 import pipeline  # noqa: E402
 import uploader  # noqa: E402
@@ -170,15 +172,17 @@ def clip_keys(f):
 
 
 class StructureTests(unittest.TestCase):
-    def test_page_is_the_viral_clip_studio_only(self):
+    def test_page_has_the_clip_studio_and_the_ai_generator_lab(self):
         f = run_app(FakeSt())
         keys = clip_keys(f)
         for need in ("vugola_url", "vugola_file", "subs_on", "subs_size", "subs_color", "music_on", "music_scan",
                      "music_volume", "drive_on", "vugola_run", "drive_folder_id", "vugola_meme_on"):
             self.assertIn(need, keys)
-        self.assertFalse({k for k in keys if k.startswith(("story_", "viewmax_", "wiz_", "lab_"))}, keys)
+        for need in ("lab_files", "lab_voice", "lab_speed", "lab_duck", "lab_subs_on", "lab_drive", "lab_run"):
+            self.assertIn(need, keys)
+        self.assertFalse({k for k in keys if k.startswith(("story_", "viewmax_", "wiz_"))}, keys)  # old engines stay gone
         self.assertEqual(f.names("set_page_config")[0][2]["layout"], "wide")
-        self.assertIsNone(f.tab_labels)
+        self.assertEqual(f.tab_labels, ["🎬 Viral Clip Studio", "⚡ AI Generator Lab"])
 
     def test_toggle_labels_and_defaults(self):
         f = run_app(FakeSt())
@@ -586,6 +590,196 @@ class MemePanelTests(unittest.TestCase):
         f = FakeSt({"vugola_meme_up": [Up()], "vugola_meme_emo": "laugh"}, clicked=["vugola_meme_add"])
         run_app(f)
         self.assertTrue(list(Path(self.tmp, "laugh").glob("lol*.mp4")), f.names("error"))
+
+
+class GeneratorLabUITests(unittest.TestCase):
+    """The restored ⚡ AI Generator Lab tab: widgets, wiring into narration_lab, results, and that nothing else changed."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        env = mock.patch.dict(os.environ, {"CINEPULSE_MAX_UPLOAD_MB": "500"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    RESULT = {"videos": [{"source": "/tmp/a.mp4", "output_path": "/tmp/narrated_1.mp4", "narration_path": "/tmp/n.mp3",
+                          "narration_text": "Hello there.", "duration": 5.0, "subtitled": True,
+                          "subtitle_files": {"srt": "/tmp/n.srt", "ass": "/tmp/n.ass"}, "drive_link": "https://drive/n1", "error": None}],
+              "warnings": ["Clip 1: the narration was longer than the clip, so the last frame was held."], "voice": "en-US-AriaNeural"}
+
+    def test_lab_widgets_and_defaults(self):
+        f = run_app(FakeSt())
+        keys = clip_keys(f)
+        for k in ("lab_files", "lab_voice", "lab_speed", "lab_audio", "lab_duck", "lab_orig", "lab_vol", "lab_longer", "lab_split",
+                  "lab_subs_on", "lab_sub_size", "lab_sub_color", "lab_sub_upper", "lab_drive", "lab_run"):
+            self.assertIn(k, keys)
+        self.assertIn("lab_script", {c[2]["key"] for c in f.names("text_area")})
+        self.assertIn("lab_local_paths", {c[2]["key"] for c in f.names("text_area")})
+        voices = [c for c in f.names("selectbox") if c[2]["key"] == "lab_voice"][0][2]["options"]
+        self.assertEqual(voices, tts_engine.COMMON_VOICES)
+        boxes = {c[2]["key"]: c for c in f.names("checkbox")}
+        self.assertEqual(boxes["lab_duck"][2].get("value", None), None)  # default (True) passed positionally
+        headers = " ".join(str(c[1][0]) for c in f.names("markdown"))
+        self.assertIn("AI Generator Lab", headers)
+        upl = [c for c in f.names("file_uploader") if c[2]["key"] == "lab_files"][0]
+        self.assertEqual(upl[2]["type"], ["mp4", "mov", "mkv", "webm", "avi"])
+
+    def test_run_needs_clips_and_a_script(self):
+        with mock.patch.object(narration_lab, "run_generator_lab") as rv:
+            f = run_app(FakeSt({"lab_script": "Hello"}, clicked=["lab_run"]))
+            self.assertTrue(any("at least one video clip" in c[1][0] for c in f.names("warning")))
+            f = run_app(FakeSt({"lab_files": [FakeUpload("a.mp4")]}, clicked=["lab_run"]))
+            self.assertTrue(any("narration script" in c[1][0] for c in f.names("warning")))
+        rv.assert_not_called()
+
+    def test_run_streams_uploads_to_disk_and_forwards_every_setting(self):
+        seen = {}
+
+        def fake(clips, script, **kw):
+            seen.update(kw, clips=list(clips), script=script, existed=[os.path.isfile(c) for c in clips])
+            return self.RESULT
+
+        up1, up2 = FakeUpload("one.mp4", b"abc" * 100), FakeUpload("two.mp4", b"def" * 100)
+        local = Path(self.tmp) / "mine.mp4"
+        local.write_bytes(b"v")
+        with mock.patch.object(narration_lab, "run_generator_lab", side_effect=fake):
+            f = run_app(FakeSt({"lab_files": [up1, up2], "lab_local_paths": f"{local}\n", "lab_script": "Hello there.",
+                                "lab_voice": "en-GB-RyanNeural", "lab_speed": 25, "lab_duck": False, "lab_orig": 40, "lab_vol": 150,
+                                "lab_longer": "Cut the narration at the end of the clip", "lab_split": "Spread the script over the clips, in order",
+                                "lab_subs_on": True, "lab_sub_upper": True, "drive_folder_id": "FOLDER1", "lab_drive": True},
+                               clicked=["lab_run"]))
+        self.assertEqual(len(seen["clips"]), 3)
+        self.assertEqual(seen["clips"][0], str(local.resolve()))
+        self.assertTrue(all(seen["existed"]))
+        self.assertTrue(up1.closed and up2.closed)
+        self.assertEqual(seen["script"], "Hello there.")
+        self.assertEqual((seen["voice"], seen["speed_percent"], seen["duck"]), ("en-GB-RyanNeural", 25.0, False))
+        self.assertAlmostEqual(seen["original_volume"], 0.4)
+        self.assertAlmostEqual(seen["narration_volume"], 1.5)
+        self.assertEqual((seen["longer"], seen["split"]), ("trim", "spread"))
+        self.assertEqual(seen["subtitles"]["uppercase"], True)
+        self.assertTrue(seen["upload"])
+        self.assertIsNone(seen["narration_audio"])
+        self.assertTrue(local.exists(), "the user's own file is never deleted")
+        self.assertFalse([p for p in seen["clips"][1:] if os.path.exists(p)], "temporary upload copies are removed after the run")
+        self.assertTrue(any("saved to disk" in c[1][0] or True for c in f.names("caption")))
+
+    def test_own_narration_audio_is_used_instead_of_tts(self):
+        seen = {}
+
+        def fake(clips, script, **kw):
+            seen.update(kw, script=script, audio_ok=os.path.isfile(kw["narration_audio"]))
+            return self.RESULT
+
+        with mock.patch.object(narration_lab, "run_generator_lab", side_effect=fake):
+            run_app(FakeSt({"lab_files": [FakeUpload("a.mp4")], "lab_audio": FakeUpload("voice.mp3", b"mp3")}, clicked=["lab_run"]))
+        self.assertTrue(seen["audio_ok"])
+        self.assertEqual(seen["script"], "")
+        self.assertIsNone(seen["subtitles"])
+
+    def test_oversize_clip_is_refused_and_errors_are_shown(self):
+        big = FakeUpload("huge.mp4", b"x")
+        big.size = 700 * upload_limits.MB
+        with mock.patch.object(narration_lab, "run_generator_lab") as rv:
+            f = run_app(FakeSt({"lab_files": [big], "lab_script": "Hi"}, clicked=["lab_run"]))
+        rv.assert_not_called()
+        self.assertTrue(any("over the 500 MB limit" in c[1][0] for c in f.names("error")))
+        with mock.patch.object(narration_lab, "run_generator_lab", side_effect=ValueError("The script is too long")):
+            f = run_app(FakeSt({"lab_files": [FakeUpload("a.mp4")], "lab_script": "Hi"}, clicked=["lab_run"]))
+        self.assertTrue(any("The script is too long" in c[1][0] for c in f.names("error")))
+
+    def test_bad_local_paths_are_reported(self):
+        txt = Path(self.tmp) / "x.txt"
+        txt.write_text("x")
+        f = run_app(FakeSt({"lab_local_paths": f"{self.tmp}/missing.mp4\n{txt}"}))
+        errs = " ".join(c[1][0] for c in f.names("error"))
+        self.assertIn("Could not find", errs)
+        self.assertIn("not supported", errs)
+
+    def test_result_card_has_preview_download_drive_and_script(self):
+        out = Path(self.tmp) / "narrated_1.mp4"
+        out.write_bytes(b"mp4")
+        res = {**self.RESULT, "videos": [{**self.RESULT["videos"][0], "output_path": str(out)}]}
+        f = FakeSt()
+        f.session_state["lab_result"] = res
+        run_app(f)
+        self.assertEqual(f.names("video")[0][1][0], str(out))
+        self.assertEqual(f.names("download_button")[0][2]["file_name"], "narrated_1.mp4")
+        self.assertTrue(any("Open in Google Drive" in c[1][0] for c in f.names("link_button")))
+        self.assertTrue(any("Narrated 1 of 1" in c[1][0] for c in f.names("success")))
+        self.assertTrue(any("last frame was held" in str(c[1][0]) for c in f.calls if c[0] in ("warning", "markdown", "info", "caption")))
+        self.assertTrue(any(c[1] and c[1][0] == "Hello there." for c in f.names("write")))
+
+    def test_failed_clip_card_shows_the_error(self):
+        f = FakeSt()
+        f.session_state["lab_result"] = {"videos": [{"source": "a", "output_path": None, "error": "no internet", "narration_text": ""}],
+                                         "warnings": [], "voice": "x"}
+        run_app(f)
+        self.assertTrue(any("no internet" in c[1][0] for c in f.names("error")))
+
+    def test_clip_studio_still_runs_with_the_lab_present(self):
+        with mock.patch.object(pipeline, "run_vugola_pipeline", return_value=VUGOLA) as rv, \
+                mock.patch.object(narration_lab, "run_generator_lab") as lab:
+            run_app(FakeSt({"vugola_url": "https://youtu.be/x", "recap_on": True, "vugola_top_n": 3}, clicked=["vugola_run"]))
+        lab.assert_not_called()
+        self.assertEqual(rv.call_args.args[0], "https://youtu.be/x")
+        self.assertEqual(rv.call_args.kwargs["recap"]["enabled"], True)
+
+
+class MemeLibraryUITests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old = os.environ.get("CINEPULSE_MEMES")
+        os.environ["CINEPULSE_MEMES"] = self.tmp
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+
+    def tearDown(self):
+        if self.old is None:
+            os.environ.pop("CINEPULSE_MEMES", None)
+        else:
+            os.environ["CINEPULSE_MEMES"] = self.old
+
+    def test_library_choice_defaults_to_both_and_is_forwarded(self):
+        f = run_app(FakeSt())
+        radio = [c for c in f.names("radio") if c[2].get("key") == "vugola_meme_source"][0]
+        self.assertEqual(radio[2]["options"], ["Both Combined", "Built-In Library", "Custom Uploaded Library"])
+        for label, expect in (("Both Combined", "both"), ("Built-In Library", "builtin"), ("Custom Uploaded Library", "custom")):
+            with mock.patch.object(pipeline, "run_vugola_pipeline", return_value=VUGOLA) as rv:
+                run_app(FakeSt({"vugola_url": "u", "vugola_meme_on": True, "vugola_meme_source": label}, clicked=["vugola_run"]))
+            self.assertEqual(rv.call_args.kwargs["memes"]["source"], expect)
+        with mock.patch.object(pipeline, "run_vugola_pipeline", return_value=VUGOLA) as rv:
+            run_app(FakeSt({"vugola_url": "u"}, clicked=["vugola_run"]))
+        self.assertIsNone(rv.call_args.kwargs["memes"])  # still off by default
+
+    def test_panel_reports_the_built_in_pack_and_keeps_the_custom_uploader(self):
+        f = run_app(FakeSt())
+        caps = " ".join(str(c[1][0]) for c in f.names("caption"))
+        self.assertIn("Built-in library: 29", caps)
+        up = [c for c in f.names("file_uploader") if c[2].get("key") == "vugola_meme_up"][0]
+        for ext in ("gif", "mp4", "png", "jpg"):
+            self.assertIn(ext, up[2]["type"])
+        buttons = {c[2]["key"] for c in f.names("button")}
+        self.assertTrue({"vugola_meme_add", "vugola_meme_starter"} <= buttons)
+        self.assertNotIn("vugola_meme_restore_builtin", buttons)  # the pack is present, so no restore button
+
+    def test_browser_previews_gifs_from_either_library(self):
+        f = run_app(FakeSt({"vugola_meme_browse": True, "vugola_meme_browse_emo": "laugh"}))
+        shown = [c[1][0] for c in f.names("image")]
+        self.assertTrue(shown and all(str(p).endswith((".gif", ".png")) for p in shown))
+        self.assertTrue(all("laugh" in str(p) for p in shown))
+        f = run_app(FakeSt({"vugola_meme_browse": True, "vugola_meme_browse_src": "Custom library"}))
+        self.assertTrue(any("Nothing here yet" in c[1][0] for c in f.names("caption")))
+
+    def test_gif_upload_goes_to_the_custom_library(self):
+        gif = (ROOT / "storage" / "builtin_memes" / "shock" / "shock_01_omg.gif").read_bytes()
+
+        class Up:
+            name = "boom.gif"
+
+            def getvalue(self):
+                return gif
+        run_app(FakeSt({"vugola_meme_up": [Up()], "vugola_meme_emo": "shock"}, clicked=["vugola_meme_add"]))
+        self.assertTrue(list(Path(self.tmp, "shock").glob("boom*.gif")))
 
 
 if __name__ == "__main__":

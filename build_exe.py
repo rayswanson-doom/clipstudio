@@ -47,8 +47,9 @@ from typing import List, Optional
 import build  # shared constants, preflight scan and helpers
 
 ROOT = Path(__file__).resolve().parent
-ZIP_NAME = "CinePulseAI-StoryRecap-1GB-Portable.zip"
-COMMIT_MESSAGE = ("feat: add 500MB/1GB streamed uploads and single-video story overview compilation")
+ZIP_NAME = "CinePulseAI-Narrator-MemePack-Portable.zip"
+COMMIT_MESSAGE = ("feat: restore AI Generator Lab script narration over uploaded clips and add built-in meme/GIF library "
+                  "to Contextual Meme Reactions")
 COMMIT_TRAILERS = (
     "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>",
     "Claude-Session: https://claude.ai/code/session_01DZZzH74mQWkTiSWum5df7Q",
@@ -179,6 +180,13 @@ def finalize(app_dir: Path, root: Path = ROOT, include_token: bool = True) -> Li
         (app_dir / ".streamlit").mkdir(exist_ok=True)
         shutil.copy2(config, app_dir / ".streamlit" / "config.toml")
         copied.append(".streamlit/config.toml")
+    mine = app_dir / "storage" / "user_memes"  # where your own memes / GIFs live (the built-in pack is inside _internal)
+    mine.mkdir(parents=True, exist_ok=True)
+    (mine / "README.txt").write_text(
+        "Put your own reaction memes here (.gif .mp4 .png .jpg), ideally inside folders named after the mood: laugh/, shock/,\n"
+        "sad/, angry/, cringe/, confused/, win/, love/, fear/, cool/. Or add them from the app: Contextual Meme Reactions.\n",
+        encoding="utf-8")
+    copied.append("storage/user_memes/")
     (app_dir / "README.txt").write_text(
         "CinePulse AI\n===========\n\n"
         f"Double-click {build.exe_name()}. Your browser opens the app at http://localhost:8501.\n"
@@ -193,6 +201,11 @@ def finalize(app_dir: Path, root: Path = ROOT, include_token: bool = True) -> Li
         "  --upload-limit 500) are streamed to disk in 4 MB pieces. For the lowest memory use pick a file with\n"
         "  'video already on this computer' - no upload needed. Tick 'Compile Clips into Single Story Overview /\n"
         "  Summary Video' to also get one recap video that plays the clips in the order they happen in the source.\n\n"
+        "AI GENERATOR LAB AND THE MEME LIBRARY\n"
+        "  The second tab, 'AI Generator Lab', narrates a script over your own video clips: free neural voices (edge-tts, needs\n"
+        "  internet while it speaks) or your own narration audio file (works offline), the clip's sound ducks under the voice,\n"
+        "  optional burned-in subtitles and Drive upload. Contextual Meme Reactions can use the built-in GIF / picture pack\n"
+        "  (inside the app, read-only), your own library (storage/user_memes), or both together.\n\n"
         "GOOGLE DRIVE AUTO-BACKUP (optional)\n"
         "  The app runs fine without it - everything is saved in the 'outputs' folder here.\n"
         "  With a Folder ID set, every finished clip (with its subtitles and music) is\n"
@@ -260,6 +273,7 @@ def validate_zip(zip_path: Path, top: Optional[str] = None) -> List[str]:
             (f"_internal/{(build.WHISPER_REL / 'model.bin').as_posix()}", (build.WHISPER_REL / "model.bin").as_posix()),
             ("_internal/frontend/app.py", "frontend/app.py"), ("README.txt",),
             ("_internal/.streamlit/config.toml", ".streamlit/config.toml"),
+            ("_internal/storage/builtin_memes/manifest.json", "storage/builtin_memes/manifest.json"),
         ]
         onnx = [n for n in names if n.startswith(f"{top}/") and n.lower().endswith(".onnx") and "rapidocr" in n.lower()]
         if len(onnx) < 2:

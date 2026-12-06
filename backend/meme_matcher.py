@@ -46,6 +46,16 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 logger = logging.getLogger(__name__)
 
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi", ".gif")
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")  # still memes: shown for a moment like a short clip
+MEDIA_EXTENSIONS = VIDEO_EXTENSIONS + IMAGE_EXTENSIONS
+LOOPING_EXTENSIONS = (".gif",) + IMAGE_EXTENSIONS      # these have no natural length: they loop / hold to fill the slot
+IMAGE_SECONDS = 2.5
+SOURCES = ("custom", "builtin", "both")
+BUILTIN_MANIFEST = "manifest.json"
+# ReactionGIF-style reaction labels (what people call a reaction) -> the emotion folders this matcher understands
+LABEL_TO_EMOTION = {"humor": "laugh", "shock": "shock", "celebration": "win", "disbelief": "confused", "applause": "win",
+                    "neutral": "cool"}
+SOURCE_PREFIX = {"custom": "my/", "builtin": "stock/"}  # keeps ids unique; "my/" sorts first, so your own clips win ties
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 MIN_CLIP_SECONDS = 0.3
 INDEX_NAME = ".meme_index.json"
@@ -108,6 +118,7 @@ ALIASES = {  # words in a folder / file name -> emotion
     "cheer": "win", "clap": "win", "applause": "win", "goal": "win",
     "love": "love", "heart": "love", "hearts": "love", "cute": "love", "kiss": "love", "aww": "love",
     "fear": "fear", "scared": "fear", "afraid": "fear", "terror": "fear", "nervous": "fear", "panic": "fear", "sweat": "fear",
+    "humor": "laugh", "disbelief": "confused", "neutral": "cool", "ok": "cool", "meh": "cool", "shrug": "cool",
     "cool": "cool", "sunglasses": "cool", "smooth": "cool", "boss": "cool", "swag": "cool", "calm": "cool",
 }
 _WORD = re.compile(r"[a-zA-Z']+")
@@ -260,6 +271,8 @@ class MemeSettings:
     max_seconds: float = 3.5        # longest stretch of one meme that is used
     min_score: float = 0.35         # confidence threshold (sentrysearch-style): weaker matches are dropped
     library_dir: Optional[str] = None
+    source: str = "custom"          # custom (your uploads) | builtin (shipped GIF pack) | both
+    builtin_dir: Optional[str] = None
 
     @classmethod
     def from_dict(cls, d: Optional[dict]) -> "MemeSettings":
@@ -272,6 +285,8 @@ class MemeSettings:
         return s
 
     def validate(self) -> None:
+        if self.source not in SOURCES:
+            raise ValueError(f"meme source must be one of: {', '.join(SOURCES)}")
         if self.mode not in MODES:
             raise ValueError(f"meme mode must be one of: {', '.join(MODES)}")
         if self.position not in POSITIONS:
@@ -289,11 +304,22 @@ class MemeSettings:
         return asdict(self)
 
 
+def _app_base() -> Path:
+    return Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
+
+
 def default_meme_dir() -> Path:
-    """storage/memes next to the exe when packaged (the temp dir if that is read-only), else in the project folder."""
-    base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
+    """Your own (custom) reaction clips: storage/user_memes next to the exe when packaged (the temp dir if that is
+    read-only), else in the project folder. An older storage/memes folder that already holds clips keeps being used."""
+    base = _app_base()
     env = os.environ.get("CINEPULSE_MEMES")
-    target = Path(env) if env else base / "storage" / "memes"
+    legacy = base / "storage" / "memes"
+    if env:
+        target = Path(env)
+    elif not (base / "storage" / "user_memes").exists() and legacy.is_dir() and any(legacy.rglob("*.*")):
+        target = legacy
+    else:
+        target = base / "storage" / "user_memes"
     try:
         target.mkdir(parents=True, exist_ok=True)
         probe = target / ".w"
@@ -301,9 +327,26 @@ def default_meme_dir() -> Path:
         probe.unlink()
         return target
     except OSError:
-        fallback = Path(tempfile.gettempdir()) / "CinePulseAI" / "storage" / "memes"
+        fallback = Path(tempfile.gettempdir()) / "CinePulseAI" / "storage" / target.name
         fallback.mkdir(parents=True, exist_ok=True)
         return fallback
+
+
+def default_builtin_dir() -> Path:
+    """The shipped reaction GIF pack, storage/builtin_memes: beside the exe, inside the PyInstaller bundle, or in the
+    project folder (the first that has a manifest; otherwise where it should be created). Never written to at run time."""
+    env = os.environ.get("CINEPULSE_BUILTIN_MEMES")
+    if env:
+        return Path(env)
+    candidates = [_app_base() / "storage" / "builtin_memes"]
+    mei = getattr(sys, "_MEIPASS", None)
+    if mei:
+        candidates.append(Path(mei) / "storage" / "builtin_memes")
+    candidates.append(Path(__file__).resolve().parent.parent / "storage" / "builtin_memes")
+    for c in candidates:
+        if (c / BUILTIN_MANIFEST).is_file():
+            return c
+    return candidates[0]
 
 
 # --------------------------------------------------------------------------- #
@@ -364,7 +407,7 @@ class MemeLibrary:
         fresh: Dict[str, dict] = {}
         ff = None
         for f in sorted(self.dir.rglob("*")):
-            if not f.is_file() or f.suffix.lower() not in VIDEO_EXTENSIONS or f.name.startswith("."):
+            if not f.is_file() or f.suffix.lower() not in MEDIA_EXTENSIONS or f.name.startswith("."):
                 continue
             rel = f.relative_to(self.dir).as_posix()
             try:
@@ -389,6 +432,8 @@ class MemeLibrary:
                 if not info["has_video"] or info["width"] <= 0:
                     self.failed.append({"path": rel, "reason": "no video stream (not a playable video)"})
                     continue
+                if f.suffix.lower() in IMAGE_EXTENSIONS:
+                    info = {**info, "duration": IMAGE_SECONDS, "has_audio": False}
                 if 0 < info["duration"] < MIN_CLIP_SECONDS:
                     self.failed.append({"path": rel, "reason": f"too short ({info['duration']:.2f}s)"})
                     continue
@@ -436,6 +481,8 @@ class MemeLibrary:
                 add(ALIASES[w], 0.8)
         max_s = extra.get("max_seconds") if isinstance(extra, dict) else None
         return {"path": str(path), "rel": rel, "name": path.name, "duration": probe["duration"], "has_audio": probe["has_audio"],
+                "loops": path.suffix.lower() in LOOPING_EXTENSIONS, "kind": ("image" if path.suffix.lower() in IMAGE_EXTENSIONS
+                                                                              else "gif" if path.suffix.lower() == ".gif" else "video"),
                 "width": probe["width"], "height": probe["height"], "emotions": emotions,
                 "tags": sorted(set(folder_words + name_words + tags)), "description": description,
                 "tag_text": " ".join(folder_words + name_words + tags + [description]).strip(),
@@ -457,8 +504,8 @@ class MemeLibrary:
     def add_file(self, filename: str, data: bytes, emotion: Optional[str] = None) -> dict:
         """Save an uploaded reaction clip (into storage/memes/<emotion>/ when an emotion is given) and index it."""
         ext = Path(filename).suffix.lower()
-        if ext not in VIDEO_EXTENSIONS:
-            raise ValueError(f"'{filename}' is not a supported video ({', '.join(VIDEO_EXTENSIONS)}).")
+        if ext not in MEDIA_EXTENSIONS:
+            raise ValueError(f"'{filename}' is not a supported video, GIF or picture ({', '.join(MEDIA_EXTENSIONS)}).")
         if not data:
             raise ValueError(f"'{filename}' is empty.")
         if len(data) > MAX_UPLOAD_BYTES:
@@ -492,7 +539,7 @@ class MemeLibrary:
 
     def remove(self, rel: str) -> bool:
         target = (self.dir / rel).resolve()
-        if self.dir.resolve() not in target.parents or target.suffix.lower() not in VIDEO_EXTENSIONS or not target.is_file():
+        if self.dir.resolve() not in target.parents or target.suffix.lower() not in MEDIA_EXTENSIONS or not target.is_file():
             return False
         target.unlink()
         self._scanned = False
@@ -517,6 +564,124 @@ class MemeLibrary:
             (self.dir / USAGE_NAME).write_text(json.dumps(use), encoding="utf-8")
         except OSError:
             pass
+
+
+class BuiltinLibrary(MemeLibrary):
+    """The shipped reaction pack (storage/builtin_memes). `manifest.json` is the source of truth, so nothing has to be
+    probed with ffmpeg at start-up and the folder can be read-only:
+
+        {"version": 1, "name": ..., "files": [{"file": "laugh/laugh_1.gif", "emotion": "laugh", "labels": ["humor"],
+         "keywords": ["lol"], "description": "...", "width": 240, "height": 240, "duration": 1.8, "has_audio": false}]}
+
+    "labels" are ReactionGIF-style reaction names (humor, shock, celebration, disbelief, applause, neutral); they are
+    mapped to the matcher's emotions through LABEL_TO_EMOTION. Files missing from disk go to the dead-letter list."""
+
+    def __init__(self, folder: Optional[str] = None, ffmpeg_path: Optional[str] = None):
+        super().__init__(folder or str(default_builtin_dir()), ffmpeg_path)
+
+    def manifest(self) -> dict:
+        p = self.dir / BUILTIN_MANIFEST
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def scan(self, force: bool = False) -> "BuiltinLibrary":
+        self.clips, self.failed = [], []
+        entries = self.manifest().get("files") or []
+        root = self.dir.resolve()
+        for e in entries:
+            rel = str((e or {}).get("file", "")).replace("\\", "/")
+            path = (self.dir / rel).resolve()
+            if not rel or root not in path.parents or path.suffix.lower() not in MEDIA_EXTENSIONS:
+                self.failed.append({"path": rel or "?", "reason": "bad manifest entry"})
+                continue
+            if not path.is_file():
+                self.failed.append({"path": rel, "reason": "listed in the manifest but missing on disk"})
+                continue
+            labels = [str(x).casefold() for x in (e.get("labels") or [])]
+            emotions = [str(e["emotion"]).casefold()] if e.get("emotion") else []
+            emotions += [LABEL_TO_EMOTION[x] for x in labels if x in LABEL_TO_EMOTION]
+            side = {"emotion": [x for x in dict.fromkeys(emotions) if x in EMOTIONS],
+                    "tags": labels + [str(k).casefold() for k in (e.get("keywords") or [])],
+                    "description": str(e.get("description", ""))}
+            probe = {"duration": float(e.get("duration") or IMAGE_SECONDS), "width": int(e.get("width") or 240),
+                     "height": int(e.get("height") or 240), "has_audio": bool(e.get("has_audio", False))}
+            clip = self._describe(rel, path, probe, {rel: side})
+            clip["labels"] = labels
+            clip["source"] = "builtin"
+            self.clips.append(clip)
+        self._scanned = True
+        return self
+
+    def add_file(self, *a, **k):  # the built-in pack is read-only; add your own files to the custom library
+        raise ValueError("The built-in library is read-only. Add your own reaction files to the custom library instead.")
+
+    def remove(self, rel: str) -> bool:
+        return False
+
+
+class CombinedLibrary:
+    """Built-in + custom libraries searched together. Clip ids get a prefix ("my/", "stock/") so they stay unique; usage is
+    remembered next to your own clips (the built-in folder may be read-only)."""
+
+    def __init__(self, custom: MemeLibrary, builtin: MemeLibrary):
+        self.parts = [("custom", custom), ("builtin", builtin)]
+        self.custom, self.builtin = custom, builtin
+        self.dir = custom.dir
+        self.clips: List[dict] = []
+        self.failed: List[dict] = []
+        self._scanned = False
+
+    def scan(self, force: bool = False) -> "CombinedLibrary":
+        self.clips, self.failed = [], []
+        for label, lib in self.parts:
+            lib.scan(force)
+            prefix = SOURCE_PREFIX[label]
+            for c in lib.clips:
+                self.clips.append({**c, "rel": prefix + c["rel"], "source": label})
+            self.failed += [{**f, "path": prefix + str(f.get("path", ""))} for f in lib.failed]
+        self._scanned = True
+        return self
+
+    def ensure_scanned(self) -> "CombinedLibrary":
+        return self if self._scanned else self.scan()
+
+    def summary(self) -> dict:
+        self.ensure_scanned()
+        per: Dict[str, int] = {}
+        for c in self.clips:
+            for e in (c["emotions"] or {"untagged": 1}):
+                per[e] = per.get(e, 0) + 1
+        return {"folder": f"{self.custom.dir} + {self.builtin.dir}", "clips": len(self.clips),
+                "builtin": sum(1 for c in self.clips if c["source"] == "builtin"),
+                "custom": sum(1 for c in self.clips if c["source"] == "custom"),
+                "per_emotion": dict(sorted(per.items())), "untagged": [c["name"] for c in self.clips if not c["emotions"]],
+                "failed": list(self.failed)}
+
+    def usage(self) -> Dict[str, int]:
+        return self.custom.usage()
+
+    def record_usage(self, matches: Iterable[dict]) -> None:
+        use = self.custom.usage()
+        for m in matches:
+            rel = m.get("meme_rel") or m.get("meme_name")
+            if rel:
+                use[rel] = use.get(rel, 0) + 1
+        try:
+            (self.custom.dir / USAGE_NAME).write_text(json.dumps(use), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def open_library(cfg: "MemeSettings", ffmpeg_path: Optional[str] = None):
+    """The library named by `cfg.source`: your own clips (default), the built-in pack, or both together."""
+    custom = MemeLibrary(cfg.library_dir, ffmpeg_path=ffmpeg_path)
+    if cfg.source == "custom":
+        return custom
+    builtin = BuiltinLibrary(cfg.builtin_dir, ffmpeg_path=ffmpeg_path)
+    return builtin if cfg.source == "builtin" else CombinedLibrary(custom, builtin)
 
 
 # --------------------------------------------------------------------------- #
@@ -650,6 +815,8 @@ def plan_memes(segments: Sequence[dict], library: MemeLibrary, settings: Optiona
         run_used[clip["rel"]] = run_used.get(clip["rel"], 0) + 1
         seg_len = seg["end"] - seg["start"]
         length = min(clip["duration"], clip["max_seconds"] or cfg.max_seconds, cfg.max_seconds)
+        if clip.get("loops"):  # a GIF / picture has no natural end: let it loop / hold long enough to be noticed
+            length = min(clip["max_seconds"] or cfg.max_seconds, cfg.max_seconds, max(clip["duration"], 2.5))
         mode = cfg.mode
         if mode == "auto":  # a big reaction takes the whole screen, a smaller one sits in a corner
             mode = "cutaway" if (a["intensity"] >= 0.8 and length >= 1.0) else "overlay"
@@ -668,6 +835,7 @@ def plan_memes(segments: Sequence[dict], library: MemeLibrary, settings: Optiona
         placed.append({"segment": i, "shot": seg.get("shot"), "start": round(start, 3), "end": end, "duration": round(end - start, 3), "text": seg["text"],
                        "emotion": a["emotion"], "intensity": a["intensity"], "meme_path": clip["path"], "meme_rel": clip["rel"],
                        "meme_name": clip["name"], "score": round(best_score, 3), "mode": mode, "trim_start": 0.0,
+                       "source": clip.get("source", "custom"), "loops": bool(clip.get("loops")), "kind": clip.get("kind", "video"),
                        "aspect": round(clip["width"] / max(1, clip["height"]), 4),
                        "use_audio": bool(cfg.use_audio and clip["has_audio"]), "volume": cfg.volume, "position": cfg.position,
                        "xy": cfg.xy, "scale": cfg.scale,
@@ -735,11 +903,11 @@ def plan_for_video(segments: Sequence[dict], settings, frame_size: Tuple[int, in
     reactions for `segments` ({"start","end","text"}), give overlays a free corner of `frame_size`, and remember which
     clips were used. Returns plan_memes()'s dict plus "library": {"folder","clips"}."""
     cfg = settings if isinstance(settings, MemeSettings) else MemeSettings.from_dict(settings)
-    lib = MemeLibrary(cfg.library_dir, ffmpeg_path=ffmpeg_path).scan()
+    lib = open_library(cfg, ffmpeg_path=ffmpeg_path).scan()
     plan = plan_memes(segments, lib, cfg, total_seconds, avoid_rects=avoid_rects, frame_size=frame_size, llm=llm, clamp=clamp)
     if record and plan["matches"]:
         lib.record_usage(plan["matches"])
-    plan["library"] = {"folder": str(lib.dir), "clips": len(lib.clips)}
+    plan["library"] = {"folder": str(lib.dir), "clips": len(lib.clips), "source": cfg.source}
     return plan
 
 
@@ -752,13 +920,17 @@ _STARTER = {  # emotion -> (clip name, caption)
     "win": ("starter_win", "YES!"), "love": ("starter_love", "aww"), "fear": ("starter_fear", "eek"), "cool": ("starter_cool", "cool")}
 
 
-def _draw_reaction_frame(emotion: str, caption: str, t: float, size: int = 320):
+def _draw_reaction_frame(emotion: str, caption: str, t: float, size: int = 320, variant: int = 0):
     import cv2
     import numpy as np
 
     img = np.zeros((size, size, 3), np.uint8)
     bg = {"laugh": (60, 170, 230), "shock": (200, 120, 60), "sad": (150, 90, 60), "angry": (40, 40, 170), "cringe": (90, 150, 110),
           "confused": (140, 110, 160), "win": (60, 190, 120), "love": (150, 90, 210), "fear": (110, 110, 70), "cool": (200, 170, 70)}[emotion]
+    if variant:  # same face, different background colour, so a pack can hold several clips per mood
+        hsv = cv2.cvtColor(np.uint8([[bg]]), cv2.COLOR_BGR2HSV)[0, 0]
+        hsv[0] = (int(hsv[0]) + 35 * variant) % 180
+        bg = tuple(int(v) for v in cv2.cvtColor(np.uint8([[hsv]]), cv2.COLOR_HSV2BGR)[0, 0])
     img[:] = bg
     cx, cy, r = size // 2, int(size * 0.48), int(size * 0.30)
     wob = math.sin(t * 14) * (6 if emotion in ("laugh", "fear", "angry") else 2)

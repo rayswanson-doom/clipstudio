@@ -45,9 +45,10 @@ ROOT = Path(__file__).resolve().parent
 APP_NAME = "CinePulseAI"
 
 BACKEND_MODULES = ["pipeline", "uploader", "scorer", "transcriber", "video_engine", "ocr_engine", "meme_matcher",
-                   "subtitle_engine", "music_finder", "social_metadata", "story_recap", "upload_limits"]
+                   "subtitle_engine", "music_finder", "social_metadata", "story_recap", "upload_limits",
+                   "narration_lab", "tts_engine", "builtin_pack"]
 REQUIRED_SOURCES = [
-    "launcher.py", "selftest.py", "frontend/app.py", ".streamlit/config.toml",
+    "launcher.py", "selftest.py", "frontend/app.py", ".streamlit/config.toml", "storage/builtin_memes/manifest.json",
     *[f"backend/{m}.py" for m in BACKEND_MODULES],
 ]
 
@@ -57,7 +58,7 @@ COLLECT_ALL = ["streamlit", "mediapipe", "faster_whisper", "cv2", "googleapiclie
 # package cannot break the PyInstaller command line.
 EXTRA_COLLECT_ALL = [
     "ctranslate2", "av", "tokenizers", "onnxruntime",
-    "google_auth_oauthlib", "yt_dlp",
+    "google_auth_oauthlib", "yt_dlp", "edge_tts",
     # on-screen text reading (RapidOCR = the PP-OCR models of PaddleOCR on ONNX; models ship inside the package)
     "rapidocr_onnxruntime", "pyclipper", "shapely", "yaml", "PIL",
 ]
@@ -242,6 +243,8 @@ def build_pyinstaller_args(root: Path = ROOT, dist: Optional[Path] = None, work:
         "--add-data", f"{root / 'frontend'}{sep}frontend",
         # server.maxUploadSize (500 MB / 1 GB uploads) and the theme
         "--add-data", f"{root / '.streamlit'}{sep}.streamlit",
+        # the built-in reaction GIF / picture pack (manifest.json + one folder per reaction); read-only at run time
+        "--add-data", f"{root / 'storage' / 'builtin_memes'}{sep}storage{'/'}builtin_memes",
     ]
     for pkg in COLLECT_ALL:
         args += ["--collect-all", pkg]
